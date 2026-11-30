@@ -22,17 +22,21 @@ SOLD_OUT_SIMILAR는 승인 공개 시각 publishedAt 이전 또는 같은 시각
 
 DB의 ALL 조정 lease와 각 규칙 lease가 같은 회차를 보호합니다. HTTP 동의 조회는 TX 밖이며 결정 시 분석 참여 잠금을 다시 확인합니다. 우선순위는 SALE_OPEN, CHECKOUT_ABANDON, SOLD_OUT_SIMILAR, CATEGORY_NEW, REPEAT_VIEW, SEARCH_MATCH입니다. 본인 판매 상품과 과거 후보 및 중복 결정을 제외합니다. 일반 규칙은 상품당 한 번, REPEAT_VIEW는 7일 간격입니다. 카운터, 결정, Outbox는 같은 TX입니다. 캠페인 대상과 알림의 Kafka key는 accountId입니다.
 
-NORMAL은 사람당 하루 2건입니다. 규칙 1, 2는 10분 간격, 나머지는 10:00 KST 회차입니다. 21:00부터 08:00까지 계산하지 않으며 Notification에서도 다시 막습니다. DEMO는 2분 회차, 계정당 회차 1건, 하루 20건이며 SQL에서부터 허용 목록만 선택합니다. 회차 키는 claim 시 고정해 처리 중 시간 경계가 지나도 같은 회차 상한을 유지합니다.
+NORMAL은 사람당 하루 2건입니다. 규칙 1, 2는 10분 간격, 나머지는 10:00 KST 회차입니다. 21:00부터 08:00까지 계산하지 않으며 Notification에서도 다시 막습니다. DEMO는 10초 회차, 계정당 회차 1건, 하루 20건이며 SQL에서부터 허용 목록만 선택합니다. 회차 키는 claim 시 고정해 처리 중 시간 경계가 지나도 같은 회차 상한을 유지합니다. lease는 기존 110초를 유지하며 장애 시 만료 후 다음 작업자가 회수합니다.
+
+DEMO는 같은 계정과 상품과 규칙 조합당 한 번만 발행합니다(REPEAT_VIEW는 기존 7일 간격). 다른 규칙의 과거 결정은 새 규칙을 막지 않으며 이미 발행한 상위 규칙은 후보 CASE에서도 건너뜁니다. 기존 recommendation_candidates 게이트는 DEMO의 CATEGORY_NEW에만 적용합니다. 최근 10분 안에 서버 begin_checkout이 있고 그 뒤 purchase가 없는 계정과 상품은 DEMO REPEAT_VIEW에서 제외합니다. NORMAL은 기존 상품 단위 중복 방지를 유지합니다. 하루 상한 20건은 그대로이므로 10초마다 새로운 대상이 있으면 약 190초에 20건에 도달할 수 있습니다. checkout_left와 FE 이탈 전송은 이번 변경에 포함하지 않습니다. 주문 취소의 기존 ORDER_LIFECYCLE FAILED를 checkout_abandoned로 수집하며 DEMO는 추가 대기 없이 이 경로를 사용합니다.
+
+CampaignJob은 작업 완료 후 10초 대기합니다. DEMO 다음 실행을 다음 10초 경계로 정하므로 정상 상태의 추가 대기는 최대 약 10초에 이전 회차 처리 시간을 더한 값입니다. AI Outbox 1초, Coupon PendingTargetJob 30초, Coupon Outbox 1초, Notification worker 1초의 기본 대기를 합하면 조건 성립 후 푸시까지 이론적 최소는 즉시이고 정상 무적체 상태의 대기 합계는 약 43초입니다. 여기에 Kafka, HTTP 및 각 작업 처리 시간이 더해지며 장애와 재시도나 대기열이 있으면 유한한 최대 시간은 보장하지 않습니다.
 
 쿠폰 규칙은 stockdrop.ai.campaign-targets.v1으로 CouponService에 요청합니다. 캠페인 code는 SALE_OPEN_NORMAL, CHECKOUT_ABANDON_NORMAL, SOLD_OUT_SIMILAR_NORMAL, CATEGORY_NEW_NORMAL이며 시연은 접미사가 _DEMO입니다. 운영자는 같은 code와 ruleCode 및 demo 값을 가진 ACTIVE TARGETED 캠페인을 먼저 생성합니다. CouponService가 발급 및 예산 소진 대체 알림을 담당합니다. REPEAT_VIEW는 CAMPAIGN_STOCK_REMINDER, SEARCH_MATCH는 CAMPAIGN_SEARCH_MATCH를 stockdrop.notifications.campaign.v1으로 보냅니다.
 
 새 입력은 1초 간격 3회 재시도 후 원 partition DLT, 계약 오류는 즉시 DLT입니다. DLT ack가 실패하면 listener를 정지하고 offset을 넘기지 않습니다. 새 캠페인 Outbox는 20회 실패 후 failed_at으로 격리합니다. 원 eventId를 유지한 운영자 재처리만 허용합니다.
 
-## 2분 시연
+## 10초 시연
 
 1. 테스트 계정 A의 분석 참여와 마케팅 동의, 맞춤 추천, Web Push 구독을 켭니다. shared 허용 목록과 demo=true 캠페인을 AI, Coupon, Notification에 동일하게 설정합니다.
 2. 시작 직전 상품 P1의 add_to_wishlist를 수집하고 P1 판매 시작을 맞춥니다. 첫 tick에는 SALE_OPEN 쿠폰 대상 한 건이 나갑니다.
-3. 다음 tick 전 다른 상품의 같은 카테고리 sold_out_view와 새 상품 P2를 준비하면 SOLD_OUT_SIMILAR가 우선 처리됩니다. 기존 GA는 그대로 두며 DEMO CATEGORY_NEW만 최근 24시간 view 최다 카테고리를 사용합니다.
+3. 다른 상품의 같은 카테고리 sold_out_view를 준비한 뒤 새 상품 P2를 승인 공개하면 다음 tick에 SOLD_OUT_SIMILAR가 우선 처리됩니다. 기존 GA는 그대로 두며 DEMO CATEGORY_NEW만 최근 24시간 view 최다 카테고리를 사용합니다.
 4. 반복 조회는 10분 안 2건, 검색은 하루 안 2자 이상입니다. 같은 tick에 여러 조건을 준비하면 1, 2, 4, 6, 3, 5 순서로 다른 대상이 뒤로 밀립니다.
 5. 주문 이탈 규칙은 실제 주문 확보 5분 뒤 만료 이벤트가 필요합니다. 시작 후 2분만으로 규칙 2를 시연하려면 시작 전에 만료 주문을 준비해야 합니다. NORMAL은 만료 30분 뒤입니다.
 6. 끝나면 AI_CAMPAIGN_MODE=OFF로 재시작하고 demo 캠페인을 pause합니다. 쿠폰 만료 임박과 회원 쿠폰은 CouponService의 별도 이벤트이며 tick과 독립입니다.

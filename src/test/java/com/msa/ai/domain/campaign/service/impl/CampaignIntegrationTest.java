@@ -361,7 +361,13 @@ class CampaignIntegrationTest {
             assertThat(target.product().startsAt()).isAfter(clock.instant());
             assertThat(tx.<Boolean>execute(status -> selected.emit(token, target))).isTrue();
             assertThat(tx.<Boolean>execute(status -> selected.emit(token, target))).isFalse();
-            assertThat(tx.<List<com.msa.ai.domain.campaign.dto.response.CampaignCandidate>>execute(status -> selected.candidates(token))).isEmpty();
+            assertThat(
+                            tx
+                                    .<List<
+                                                    com.msa.ai.domain.campaign.dto.response
+                                                            .CampaignCandidate>>
+                                            execute(status -> selected.candidates(token)))
+                    .isEmpty();
             assertThat(db.queryForObject("select count(*) from ai.outbox_events", Integer.class))
                     .isEqualTo(1);
         }
@@ -384,7 +390,7 @@ class CampaignIntegrationTest {
                 ended);
         db.update(
                 "update ai.published_products set payload=(cast(payload as"
-                    + " jsonb)-'publishedAt')::text where product_id=?",
+                        + " jsonb)-'publishedAt')::text where product_id=?",
                 missing);
         var selected = campaign(mode);
         UUID token = tx.execute(status -> selected.claim());
@@ -403,7 +409,9 @@ class CampaignIntegrationTest {
         event(A, "view_item", old, published);
         UUID batch = UUID.randomUUID();
         db.update(
-                "update ai.ga_sync_state set active_batch_id=?,completed_through=? where id='ga4'",
+                "insert into ai.ga_sync_state(id,active_batch_id,completed_through)"
+                    + " values('ga4',?,?) on conflict(id) do update set"
+                    + " active_batch_id=excluded.active_batch_id,completed_through=excluded.completed_through",
                 batch,
                 LocalDate.of(2026, 11, 25));
         db.update(
@@ -435,7 +443,7 @@ class CampaignIntegrationTest {
             assertThat(
                             db.queryForObject(
                                             "select next_run_at from ai.campaign_rules where"
-                                                + " rule_code='SOLD_OUT_SIMILAR'",
+                                                    + " rule_code='SOLD_OUT_SIMILAR'",
                                             java.sql.Timestamp.class)
                                     .toInstant())
                     .isEqualTo(Instant.parse("2026-11-26T01:00:00Z"));
@@ -443,6 +451,160 @@ class CampaignIntegrationTest {
             UUID next = tx.execute(status -> selected.claim());
             var later = tx.execute(status -> selected.candidates(next));
             assertThat(later).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"REPEAT_VIEW", "CATEGORY_NEW", "SALE_OPEN"})
+    void demoCheckoutCanFollowOtherRulesAndOnlyEmitsOnce(String previous) throws Exception {
+        Instant now = clock.instant();
+        UUID p = product("checkout", now.minusSeconds(7200), now.minusSeconds(60));
+        if ("SALE_OPEN".equals(previous)) event(A, "add_to_wishlist", p, now.minusSeconds(120));
+        var published =
+                json.readValue(
+                        db.queryForObject(
+                                "select payload from ai.published_products where product_id=?",
+                                String.class,
+                                p),
+                        Published.class);
+        UUID token = store.claim();
+        assertThat(
+                        store.emit(
+                                token,
+                                new com.msa.ai.domain.campaign.dto.response.CampaignCandidate(
+                                        A, identities.get(A).analyticsId(), previous, published)))
+                .isTrue();
+        store.complete(token);
+        clock.now = now.plusSeconds(11);
+        event(A, "begin_checkout", p, now);
+        event(A, "checkout_abandoned", p, now.plusSeconds(1));
+        UUID next = store.claim();
+        assertThat(store.claim()).isNull();
+        var target = store.candidates(next).getFirst();
+        assertThat(target.ruleCode()).isEqualTo("CHECKOUT_ABANDON");
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var results =
+                    executor.invokeAll(
+                            List.<Callable<Boolean>>of(
+                                    () -> store.emit(next, target),
+                                    () -> store.emit(next, target)));
+            assertThat(List.of(results.get(0).get(), results.get(1).get()))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+        store.complete(next);
+        clock.now = now.plusSeconds(22);
+        event(A, "checkout_abandoned", p, clock.instant());
+        UUID last = store.claim();
+        assertThat(store.candidates(last)).noneMatch(c -> c.ruleCode().equals("CHECKOUT_ABANDON"));
+        assertThat(store.emit(last, target)).isFalse();
+        assertThat(
+                        db.queryForObject(
+                                "select count(*) from ai.campaign_decisions where"
+                                        + " rule_code='CHECKOUT_ABANDON'",
+                                Integer.class))
+                .isEqualTo(1);
+    }
+
+    @Test
+    void demoTenSecondTickRetainsLeaseRecoveryAndDailyCap() {
+        Instant now = clock.instant();
+        UUID token = store.claim();
+        assertThat(store.claim()).isNull();
+        assertThat(
+                        db.queryForObject(
+                                "select tick from ai.campaign_rules where rule_code='ALL'",
+                                Long.class))
+                .isEqualTo(now.getEpochSecond() / 10);
+        clock.now = now.plusSeconds(109);
+        assertThat(store.claim()).isNull();
+        clock.now = now.plusSeconds(110);
+        UUID recovered = store.claim();
+        assertThat(recovered).isNotNull().isNotEqualTo(token);
+        store.complete(recovered);
+        assertThat(
+                        db.queryForObject(
+                                        "select next_run_at from ai.campaign_rules where"
+                                                + " rule_code='ALL'",
+                                        java.sql.Timestamp.class)
+                                .toInstant())
+                .isEqualTo(now.plusSeconds(120));
+    }
+
+    @Test
+    void normalStillBlocksOtherRulesForTheSameProduct() {
+        clock.now = Instant.parse("2026-11-25T01:00:00Z");
+        Instant now = clock.instant();
+        UUID p = product("checkout", now.minusSeconds(7200), now.minusSeconds(60));
+        event(A, "add_to_wishlist", p, now.minusSeconds(120));
+        var normal = campaign("NORMAL");
+        UUID token = tx.execute(status -> normal.claim());
+        var first = tx.execute(status -> normal.candidates(token)).getFirst();
+        assertThat(tx.<Boolean>execute(status -> normal.emit(token, first))).isTrue();
+        event(A, "begin_checkout", p, now.minusSeconds(3600));
+        event(A, "checkout_abandoned", p, now.minusSeconds(1800));
+        var later = tx.execute(status -> normal.candidates(token));
+        assertThat(later).isEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DEMO,0,false", "DEMO,601,true", "NORMAL,0,true"})
+    void recentUnpaidServerHoldSuppressesRepeatViewOnlyInDemo(
+            String mode, int age, boolean expected) {
+        clock.now = Instant.parse("2026-11-25T01:00:00Z");
+        Instant now = clock.instant();
+        UUID p = product("repeat", now.minusSeconds(7200), now.minusSeconds(3600));
+        for (int i = 0; i < 3; i++) event(A, "view_item", p, now.minusSeconds(i + 30));
+        event(A, "begin_checkout", p, now.minusSeconds(age));
+        var selected = campaign(mode);
+        UUID token = tx.execute(status -> selected.claim());
+        var targets = tx.execute(status -> selected.candidates(token));
+        assertThat(targets).hasSize(expected ? 1 : 0);
+        if (expected) assertThat(targets.getFirst().ruleCode()).isEqualTo("REPEAT_VIEW");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "DEMO,true,false,true",
+        "DEMO,false,false,false",
+        "DEMO,true,true,false",
+        "NORMAL,true,false,false"
+    })
+    void failedLifecycleUsesExistingAbandonmentRules(
+            String mode, boolean held, boolean purchased, boolean expected) {
+        Instant now = clock.instant();
+        UUID p = product("checkout", now.minusSeconds(7200), now.minusSeconds(3600));
+        UUID order = UUID.randomUUID();
+        for (String phase :
+                purchased
+                        ? List.of("HELD", "FAILED", "CONFIRMED")
+                        : held ? List.of("HELD", "FAILED") : List.of("FAILED")) {
+            var payload = new LinkedHashMap<String, Object>();
+            payload.put(
+                    "eventId",
+                    UUID.nameUUIDFromBytes(
+                            ("ORDER_LIFECYCLE:" + order + ":" + phase)
+                                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            payload.put("schemaVersion", 1);
+            payload.put("type", "ORDER_LIFECYCLE");
+            payload.put("phase", phase);
+            payload.put("orderId", order);
+            payload.put("buyerId", A);
+            payload.put("productId", p);
+            payload.put("paymentStarted", false);
+            payload.put("occurredAt", now);
+            behavior.lifecycle(A.toString(), json.writeValueAsBytes(payload));
+        }
+        var selected = campaign(mode);
+        UUID token = tx.execute(status -> selected.claim());
+        var targets = tx.execute(status -> selected.candidates(token));
+        assertThat(targets).hasSize(expected ? 1 : 0);
+        if (expected) {
+            var target = targets.getFirst();
+            assertThat(target.ruleCode()).isEqualTo("CHECKOUT_ABANDON");
+            assertThat(tx.<Boolean>execute(status -> selected.emit(token, target))).isTrue();
+            assertThat(tx.<Boolean>execute(status -> selected.emit(token, target))).isFalse();
+            assertThat(db.queryForObject("select count(*) from ai.outbox_events", Integer.class))
+                    .isEqualTo(1);
         }
     }
 
