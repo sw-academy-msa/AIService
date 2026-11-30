@@ -18,6 +18,8 @@ POST /api/v1/ai/events는 BUYER JWT 주체만 받습니다. events 최대 20건,
 
 ## 계산과 발행
 
+SOLD_OUT_SIMILAR는 승인 공개 시각 publishedAt 이전 또는 같은 시각에 같은 categoryCode의 다른 품절 상품을 본 사람을 대상으로 합니다. 판매 시작 전에도 대상이며 endsAt이 현재 이하이면 제외합니다. NORMAL은 최근 14일, DEMO는 최근 1일의 sold_out_view만 사용합니다. publishedAt은 수신 시 필수 검증하며 과거 payload에 누락되어도 SQL 비교는 성립하지 않아 이 규칙에서 제외됩니다. CATEGORY_NEW보다 우선하며 중복 방지와 NORMAL의 일일 회차는 유지합니다.
+
 DB의 ALL 조정 lease와 각 규칙 lease가 같은 회차를 보호합니다. HTTP 동의 조회는 TX 밖이며 결정 시 분석 참여 잠금을 다시 확인합니다. 우선순위는 SALE_OPEN, CHECKOUT_ABANDON, SOLD_OUT_SIMILAR, CATEGORY_NEW, REPEAT_VIEW, SEARCH_MATCH입니다. 본인 판매 상품과 과거 후보 및 중복 결정을 제외합니다. 일반 규칙은 상품당 한 번, REPEAT_VIEW는 7일 간격입니다. 카운터, 결정, Outbox는 같은 TX입니다. 캠페인 대상과 알림의 Kafka key는 accountId입니다.
 
 NORMAL은 사람당 하루 2건입니다. 규칙 1, 2는 10분 간격, 나머지는 10:00 KST 회차입니다. 21:00부터 08:00까지 계산하지 않으며 Notification에서도 다시 막습니다. DEMO는 2분 회차, 계정당 회차 1건, 하루 20건이며 SQL에서부터 허용 목록만 선택합니다. 회차 키는 claim 시 고정해 처리 중 시간 경계가 지나도 같은 회차 상한을 유지합니다.
