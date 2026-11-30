@@ -68,11 +68,11 @@ public class CampaignStoreImpl implements CampaignStore {
                                 "now",
                                 now,
                                 "tick",
-                                now.getEpochSecond() / 120,
+                                now.getEpochSecond() / (config.demo() ? 10 : 120),
                                 "demo",
                                 config.demo(),
                                 "horizon",
-                                now.plusSeconds(120)));
+                                now.plusSeconds(config.demo() ? 10 : 120)));
         if (count == 1) {
             db.update(
                     "update ai.campaign_rules set lease_token=:t,lease_until=:until where"
@@ -103,6 +103,7 @@ public class CampaignStoreImpl implements CampaignStore {
         params.put("now", now);
         params.put("viewsAfter", now.minusSeconds(config.demo() ? 600 : 86400));
         params.put("viewCount", config.demo() ? 2 : 3);
+        params.put("checkoutAfter", now.minusSeconds(600));
         params.put("abandonBefore", now.minusSeconds(config.demo() ? 0 : 1800));
         params.put("soldAfter", now.minus(Duration.ofDays(config.demo() ? 1 : 14)));
         params.put("searchAfter", now.minus(Duration.ofDays(config.demo() ? 1 : 7)));
@@ -119,13 +120,13 @@ public class CampaignStoreImpl implements CampaignStore {
                 with products as (select product_id,cast(payload as jsonb) p,payload from ai.published_products), audience as (
                 select i.account_id,i.analytics_id,p.payload,p.product_id,
                 case
-                when cast(p.p->>'startsAt' as timestamptz)<=:now and cast(p.p->>'startsAt' as timestamptz)>cast(:now as timestamptz)-interval '30 minutes'
-                  and exists(select 1 from ai.behavior_events w where w.account_id=i.account_id and w.product_id=p.product_id and w.name='add_to_wishlist' and not exists(select 1 from ai.behavior_events x where x.account_id=i.account_id and x.product_id=p.product_id and x.name='remove_from_wishlist' and x.occurred_at>=w.occurred_at)) then 'SALE_OPEN'
-                when exists(select 1 from ai.behavior_events a where a.account_id=i.account_id and a.product_id=p.product_id and a.name='checkout_abandoned' and a.occurred_at<=:abandonBefore and exists(select 1 from ai.behavior_events h where h.account_id=i.account_id and h.product_id=p.product_id and h.name='begin_checkout' and h.occurred_at<=a.occurred_at) and not exists(select 1 from ai.behavior_events u where u.account_id=i.account_id and u.product_id=p.product_id and u.name='purchase' and u.occurred_at>=a.occurred_at)) then 'CHECKOUT_ABANDON'
-                when :daily and cast(p.p->>'startsAt' as timestamptz)<=:now and exists(select 1 from ai.behavior_events s join products old on old.product_id=s.product_id where s.account_id=i.account_id and s.name='sold_out_view' and s.occurred_at>=:soldAfter and old.p->>'categoryCode'=p.p->>'categoryCode' and s.product_id<>p.product_id and s.occurred_at<=cast(p.p->>'startsAt' as timestamptz)) then 'SOLD_OUT_SIMILAR'
-                when :daily and ((not :demo and exists(select 1 from ai.category_interests c join ai.ga_sync_state g on g.active_batch_id=c.batch_id where g.id='ga4' and g.completed_through>=cast(:day as date)-3 and c.identity_account_id=i.account_id and c.category_name=p.p->>'categoryName')) or (:demo and p.p->>'categoryCode'=(select v.p->>'categoryCode' from ai.behavior_events b join products v on v.product_id=b.product_id where b.account_id=i.account_id and b.name='view_item' and b.occurred_at>=cast(:now as timestamptz)-interval '24 hours' and b.occurred_at<=cast(p.p->>'publishedAt' as timestamptz) group by v.p->>'categoryCode' order by count(*) desc,v.p->>'categoryCode' limit 1))) then 'CATEGORY_NEW'
-                when :daily and cast(p.p->>'startsAt' as timestamptz)<=:now and (select count(*) from ai.behavior_events v where v.account_id=i.account_id and v.product_id=p.product_id and v.name='view_item' and v.occurred_at>=:viewsAfter)>=:viewCount and not exists(select 1 from ai.behavior_events u where u.account_id=i.account_id and u.product_id=p.product_id and u.name='purchase') then 'REPEAT_VIEW'
-                when :daily and exists(select 1 from ai.behavior_events s where s.account_id=i.account_id and s.name='search' and s.occurred_at>=:searchAfter and length(s.search_term)>=2 and position(s.search_term in lower(p.p->>'productName'))>0 and s.occurred_at<=cast(p.p->>'publishedAt' as timestamptz)) then 'SEARCH_MATCH'
+                when (not :demo or not exists(select 1 from ai.campaign_decisions d where d.account_id=i.account_id and d.product_id=p.product_id and d.rule_code='SALE_OPEN' and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))) and (cast(p.p->>'startsAt' as timestamptz)<=:now and cast(p.p->>'startsAt' as timestamptz)>cast(:now as timestamptz)-interval '30 minutes'
+                  and exists(select 1 from ai.behavior_events w where w.account_id=i.account_id and w.product_id=p.product_id and w.name='add_to_wishlist' and not exists(select 1 from ai.behavior_events x where x.account_id=i.account_id and x.product_id=p.product_id and x.name='remove_from_wishlist' and x.occurred_at>=w.occurred_at))) then 'SALE_OPEN'
+                when (not :demo or not exists(select 1 from ai.campaign_decisions d where d.account_id=i.account_id and d.product_id=p.product_id and d.rule_code='CHECKOUT_ABANDON' and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))) and (exists(select 1 from ai.behavior_events a where a.account_id=i.account_id and a.product_id=p.product_id and a.name='checkout_abandoned' and a.occurred_at<=:abandonBefore and exists(select 1 from ai.behavior_events h where h.account_id=i.account_id and h.product_id=p.product_id and h.name='begin_checkout' and h.occurred_at<=a.occurred_at) and not exists(select 1 from ai.behavior_events u where u.account_id=i.account_id and u.product_id=p.product_id and u.name='purchase' and u.occurred_at>=a.occurred_at))) then 'CHECKOUT_ABANDON'
+                when (not :demo or not exists(select 1 from ai.campaign_decisions d where d.account_id=i.account_id and d.product_id=p.product_id and d.rule_code='SOLD_OUT_SIMILAR' and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))) and (:daily and exists(select 1 from ai.behavior_events s join products old on old.product_id=s.product_id where s.account_id=i.account_id and s.name='sold_out_view' and s.occurred_at>=:soldAfter and old.p->>'categoryCode'=p.p->>'categoryCode' and s.product_id<>p.product_id and s.occurred_at<=cast(p.p->>'publishedAt' as timestamptz))) then 'SOLD_OUT_SIMILAR'
+                when (not :demo or not exists(select 1 from ai.campaign_decisions d where d.account_id=i.account_id and d.product_id=p.product_id and d.rule_code='CATEGORY_NEW' and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))) and (not :demo or not exists(select 1 from ai.recommendation_candidates c where c.account_id=i.account_id and c.product_id=p.product_id)) and (:daily and ((not :demo and exists(select 1 from ai.category_interests c join ai.ga_sync_state g on g.active_batch_id=c.batch_id where g.id='ga4' and g.completed_through>=cast(:day as date)-3 and c.identity_account_id=i.account_id and c.category_name=p.p->>'categoryName')) or (:demo and p.p->>'categoryCode'=(select v.p->>'categoryCode' from ai.behavior_events b join products v on v.product_id=b.product_id where b.account_id=i.account_id and b.name='view_item' and b.occurred_at>=cast(:now as timestamptz)-interval '24 hours' and b.occurred_at<=cast(p.p->>'publishedAt' as timestamptz) group by v.p->>'categoryCode' order by count(*) desc,v.p->>'categoryCode' limit 1)))) then 'CATEGORY_NEW'
+                when (not :demo or not exists(select 1 from ai.campaign_decisions d where d.account_id=i.account_id and d.product_id=p.product_id and d.rule_code='REPEAT_VIEW' and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))) and (:daily and cast(p.p->>'startsAt' as timestamptz)<=:now and (select count(*) from ai.behavior_events v where v.account_id=i.account_id and v.product_id=p.product_id and v.name='view_item' and v.occurred_at>=:viewsAfter)>=:viewCount and not exists(select 1 from ai.behavior_events u where u.account_id=i.account_id and u.product_id=p.product_id and u.name='purchase')) and (not :demo or not exists(select 1 from ai.behavior_events h where h.account_id=i.account_id and h.product_id=p.product_id and h.name='begin_checkout' and h.source='SERVER' and h.occurred_at>=:checkoutAfter and not exists(select 1 from ai.behavior_events u where u.account_id=i.account_id and u.product_id=p.product_id and u.name='purchase' and u.occurred_at>=h.occurred_at))) then 'REPEAT_VIEW'
+                when (not :demo or not exists(select 1 from ai.campaign_decisions d where d.account_id=i.account_id and d.product_id=p.product_id and d.rule_code='SEARCH_MATCH' and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))) and (:daily and exists(select 1 from ai.behavior_events s where s.account_id=i.account_id and s.name='search' and s.occurred_at>=:searchAfter and length(s.search_term)>=2 and position(s.search_term in lower(p.p->>'productName'))>0 and s.occurred_at<=cast(p.p->>'publishedAt' as timestamptz))) then 'SEARCH_MATCH'
                 end rule_code
                 from ai.analytics_identities i cross join products p
                 where (not :demo or i.account_id in (:ids)) and i.account_id<>cast(p.p->>'sellerId' as uuid) and cast(p.p->>'endsAt' as timestamptz)>:now
@@ -133,8 +134,8 @@ public class CampaignStoreImpl implements CampaignStore {
                 select a.*,case a.rule_code when 'SALE_OPEN' then 1 when 'CHECKOUT_ABANDON' then 2 when 'SOLD_OUT_SIMILAR' then 3 when 'CATEGORY_NEW' then 4 when 'REPEAT_VIEW' then 5 else 6 end priority
                 from audience a join ai.campaign_rules r on r.rule_code=a.rule_code
                 where a.rule_code is not null and r.enabled and r.lease_token=:token
-                and not exists(select 1 from ai.campaign_decisions d where d.account_id=a.account_id and d.product_id=a.product_id and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))
-                and not exists(select 1 from ai.recommendation_candidates c where c.account_id=a.account_id and c.product_id=a.product_id)
+                and not exists(select 1 from ai.campaign_decisions d where d.account_id=a.account_id and d.product_id=a.product_id and (not :demo or d.rule_code=a.rule_code) and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))
+                and (:demo and a.rule_code<>'CATEGORY_NEW' or not exists(select 1 from ai.recommendation_candidates c where c.account_id=a.account_id and c.product_id=a.product_id))
                 and (select coalesce(max(count),0) from ai.campaign_daily_counters dc where dc.account_id=a.account_id and dc.day_kst=:day)<:cap
                 ), ranked as (
                 select e.*,row_number() over(partition by account_id order by priority,product_id) audience_rank from eligible e
@@ -181,9 +182,22 @@ public class CampaignStoreImpl implements CampaignStore {
                                 .getBytes(StandardCharsets.UTF_8));
         if (!db.query(
                         "select 1 from ai.campaign_decisions where id=:id or (account_id=:a and"
-                                + " product_id=:p and (rule_code<>'REPEAT_VIEW' or"
-                                + " created_at>cast(:now as timestamptz)-interval '7 days'))",
-                        Map.of("id", id, "a", c.accountId(), "p", product, "now", now))
+                                + " product_id=:p and (:normal or rule_code=:rule) and"
+                                + " (rule_code<>'REPEAT_VIEW' or created_at>cast(:now as"
+                                + " timestamptz)-interval '7 days'))",
+                        Map.of(
+                                "id",
+                                id,
+                                "a",
+                                c.accountId(),
+                                "p",
+                                product,
+                                "now",
+                                now,
+                                "normal",
+                                !config.demo(),
+                                "rule",
+                                rule))
                 .isEmpty()) return false;
         if (config.demo()
                 && !db.query(
@@ -305,7 +319,7 @@ public class CampaignStoreImpl implements CampaignStore {
     public void complete(UUID token) {
         if (!owned(token)) return;
         Instant now = clock.instant();
-        long interval = config.demo() ? 120 : 600;
+        long interval = config.demo() ? 10 : 600;
         Instant next = Instant.ofEpochSecond((now.getEpochSecond() / interval + 1) * interval);
         var kst = now.atZone(ZoneId.of("Asia/Seoul"));
         Instant daily =
