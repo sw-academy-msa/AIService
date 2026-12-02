@@ -433,11 +433,22 @@ class CampaignIntegrationTest {
                                         && c.ruleCode().equals("SOLD_OUT_SIMILAR"));
         db.update("delete from ai.behavior_events where name='sold_out_view'");
         var fallback = tx.execute(status -> selected.candidates(token));
-        assertThat(fallback)
-                .anyMatch(
-                        c ->
-                                c.product().productId().equals(upcoming)
-                                        && c.ruleCode().equals("CATEGORY_NEW"));
+        if ("NORMAL".equals(mode)) {
+            // 일반 모드는 계정당 1건만 고르므로 같은 분류의 두 상품 중 하나만 CATEGORY_NEW 후보가 됩니다.
+            assertThat(fallback)
+                    .singleElement()
+                    .satisfies(
+                            c -> {
+                                assertThat(c.ruleCode()).isEqualTo("CATEGORY_NEW");
+                                assertThat(c.product().productId()).isIn(old, upcoming);
+                            });
+        } else {
+            assertThat(fallback)
+                    .anyMatch(
+                            c ->
+                                    c.product().productId().equals(upcoming)
+                                            && c.ruleCode().equals("CATEGORY_NEW"));
+        }
         tx.executeWithoutResult(status -> selected.complete(token));
         if ("NORMAL".equals(mode)) {
             assertThat(
@@ -546,6 +557,45 @@ class CampaignIntegrationTest {
         assertThat(later).isEmpty();
     }
 
+    @Test
+    void normalSendsOnlyOneCampaignPerAccountEveryThirtyDays() throws Exception {
+        clock.now = Instant.parse("2026-11-25T01:00:00Z");
+        Instant now = clock.instant();
+        UUID first = product("monthly", now.minusSeconds(7200), now.minusSeconds(60));
+        UUID second = product("monthly", now.minusSeconds(7200), now.minusSeconds(60));
+        event(A, "add_to_wishlist", first, now.minusSeconds(120));
+        event(A, "add_to_wishlist", second, now.minusSeconds(120));
+        var normal = campaign("NORMAL");
+        UUID token = tx.execute(status -> normal.claim());
+        var targets = tx.execute(status -> normal.candidates(token));
+        assertThat(targets).filteredOn(c -> c.accountId().equals(A)).hasSize(1);
+        assertThat(tx.<Boolean>execute(status -> normal.emit(token, targets.getFirst()))).isTrue();
+        var blocked = tx.execute(status -> normal.candidates(token));
+        assertThat(blocked).noneMatch(c -> c.accountId().equals(A));
+        UUID other = targets.getFirst().product().productId().equals(first) ? second : first;
+        var published =
+                json.readValue(
+                        db.queryForObject(
+                                "select payload from ai.published_products where product_id=?",
+                                String.class,
+                                other),
+                        Published.class);
+        var direct =
+                new com.msa.ai.domain.campaign.dto.response.CampaignCandidate(
+                        A, identities.get(A).analyticsId(), "SALE_OPEN", published);
+        assertThat(tx.<Boolean>execute(status -> normal.emit(token, direct))).isFalse();
+        tx.executeWithoutResult(status -> normal.complete(token));
+
+        clock.now = now.plus(Duration.ofDays(31));
+        Instant later = clock.instant();
+        UUID next = product("monthly", later.minusSeconds(7200), later.minusSeconds(60));
+        event(A, "add_to_wishlist", next, later.minusSeconds(120));
+        UUID again = tx.execute(status -> normal.claim());
+        var renewed = tx.execute(status -> normal.candidates(again));
+        assertThat(renewed)
+                .anyMatch(c -> c.accountId().equals(A) && c.product().productId().equals(next));
+    }
+
     @ParameterizedTest
     @CsvSource({"DEMO,0,false", "DEMO,601,true", "NORMAL,0,true"})
     void recentUnpaidServerHoldSuppressesRepeatViewOnlyInDemo(
@@ -638,11 +688,13 @@ class CampaignIntegrationTest {
         }
         UUID token = store.claim();
         var targets = tx.execute(status -> normal.candidates(token));
+        // 일반 모드는 계정마다 30일에 1건만 보내므로 관심 상품이 3개여도 1건만 나갑니다.
+        assertThat(targets).hasSize(1);
         for (var target : targets) tx.executeWithoutResult(status -> normal.emit(token, target));
         assertThat(db.queryForObject("select count(*) from ai.outbox_events", Integer.class))
-                .isEqualTo(2);
+                .isEqualTo(1);
         assertThat(db.queryForObject("select count from ai.campaign_daily_counters", Integer.class))
-                .isEqualTo(2);
+                .isEqualTo(1);
         clock.now = Instant.parse("2026-11-25T12:00:00Z");
         UUID nightClaim = tx.execute(status -> normal.claim());
         assertThat(nightClaim).isNull();
