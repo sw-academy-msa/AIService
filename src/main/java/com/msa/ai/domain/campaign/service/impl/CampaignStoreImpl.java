@@ -112,8 +112,9 @@ public class CampaignStoreImpl implements CampaignStore {
         params.put("ids", config.demo() ? config.accounts() : Set.of(new UUID(0, 0)));
         params.put("day", kst.toLocalDate());
         params.put("token", token);
-        params.put("cap", config.demo() ? 20 : 2);
-        params.put("perAccount", config.demo() ? 1 : 2);
+        params.put("cap", config.demo() ? 20 : 3);
+        // 일반 모드는 SALE_OPEN, 다른 쿠폰, 맞춤 알림 세 묶음에서 각각 1건씩 고를 수 있도록 계정당 3건까지 둡니다.
+        params.put("perAccount", config.demo() ? 1 : 3);
         // 마지막 관심 등록, 주문 이탈, 조회 빈도와 공개 상품을 현재 동의 가명에만 연결합니다.
         String sql =
                 """
@@ -137,9 +138,12 @@ public class CampaignStoreImpl implements CampaignStore {
                 and not exists(select 1 from ai.campaign_decisions d where d.account_id=a.account_id and d.product_id=a.product_id and (not :demo or d.rule_code=a.rule_code) and (d.rule_code<>'REPEAT_VIEW' or d.created_at>cast(:now as timestamptz)-interval '7 days'))
                 and (:demo and a.rule_code<>'CATEGORY_NEW' or not exists(select 1 from ai.recommendation_candidates c where c.account_id=a.account_id and c.product_id=a.product_id))
                 and (select coalesce(max(count),0) from ai.campaign_daily_counters dc where dc.account_id=a.account_id and dc.day_kst=:day)<:cap
+                and (:demo or not exists(select 1 from ai.campaign_decisions m where m.account_id=a.account_id and (case when m.rule_code='SALE_OPEN' then 3 when m.coupon_required then 1 else 2 end)=(case when a.rule_code='SALE_OPEN' then 3 when a.rule_code in ('CHECKOUT_ABANDON','SOLD_OUT_SIMILAR','CATEGORY_NEW') then 1 else 2 end) and m.created_at>cast(:now as timestamptz)-case when m.rule_code<>'SALE_OPEN' and m.coupon_required then interval '30 days' else interval '7 days' end))
                 ), ranked as (
-                select e.*,row_number() over(partition by account_id order by priority,product_id) audience_rank from eligible e
-                ) select account_id,analytics_id,payload,rule_code from ranked where audience_rank<=:perAccount
+                select e.*,row_number() over(partition by account_id,case when :demo then 0 when priority=1 then 3 when priority<=4 then 1 else 2 end order by priority,product_id) group_rank from eligible e
+                ), grouped as (
+                select g.*,row_number() over(partition by account_id order by priority,product_id) audience_rank from ranked g where group_rank=1
+                ) select account_id,analytics_id,payload,rule_code from grouped where audience_rank<=:perAccount
                 order by priority,account_id,product_id limit 1000
                 """;
         var result = new ArrayList<CampaignCandidate>();
@@ -208,6 +212,27 @@ public class CampaignStoreImpl implements CampaignStore {
         boolean coupon =
                 Set.of("SALE_OPEN", "CHECKOUT_ABANDON", "SOLD_OUT_SIMILAR", "CATEGORY_NEW")
                         .contains(rule);
+        // 일반 모드는 SALE_OPEN 쿠폰 7일, 다른 쿠폰 30일, 쿠폰 없는 맞춤 알림 7일에 계정당 한 번만 보내며
+        // 세 묶음은 따로 셉니다. 계정 잠금 안에서 같은 묶음의 최근 결정만 확인합니다.
+        boolean saleOpen = "SALE_OPEN".equals(rule);
+        String group =
+                saleOpen
+                        ? "rule_code='SALE_OPEN'"
+                        : coupon ? "rule_code<>'SALE_OPEN' and coupon_required" : "not coupon_required";
+        if (!config.demo()
+                && !db.query(
+                                "select 1 from ai.campaign_decisions where account_id=:a and "
+                                        + group
+                                        + " and created_at>cast(:now as"
+                                        + " timestamptz)-cast(:window as interval)",
+                                Map.of(
+                                        "a",
+                                        c.accountId(),
+                                        "now",
+                                        now,
+                                        "window",
+                                        coupon && !saleOpen ? "30 days" : "7 days"))
+                        .isEmpty()) return false;
         // 기존 후보와 같은 유니크 키를 먼저 확보해 NORMAL/OFF 복제본이 섞여도 둘 중 하나만 발행합니다.
         boolean categoryGate = "CATEGORY_NEW".equals(rule);
         if (categoryGate
@@ -231,7 +256,7 @@ public class CampaignStoreImpl implements CampaignStore {
         var params = new HashMap<String, Object>();
         params.put("a", c.accountId());
         params.put("d", day);
-        params.put("cap", config.demo() ? 20 : 2);
+        params.put("cap", config.demo() ? 20 : 3);
         if (db.query(
                         "insert into ai.campaign_daily_counters(account_id,day_kst,count)"
                                 + " values(:a,:d,1) on conflict(account_id,day_kst) do update set"
