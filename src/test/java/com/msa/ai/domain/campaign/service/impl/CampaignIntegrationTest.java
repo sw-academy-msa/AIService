@@ -561,10 +561,10 @@ class CampaignIntegrationTest {
     void normalSendsOnlyOneCouponPerAccountEveryThirtyDays() throws Exception {
         clock.now = Instant.parse("2026-11-25T01:00:00Z");
         Instant now = clock.instant();
-        UUID first = product("monthly", now.minusSeconds(7200), now.minusSeconds(60));
-        UUID second = product("monthly", now.minusSeconds(7200), now.minusSeconds(60));
-        event(A, "add_to_wishlist", first, now.minusSeconds(120));
-        event(A, "add_to_wishlist", second, now.minusSeconds(120));
+        UUID first = product("monthly", now.minusSeconds(7200), now.minusSeconds(3600));
+        UUID second = product("monthly", now.minusSeconds(7200), now.minusSeconds(3600));
+        abandon(A, first, now);
+        abandon(A, second, now);
         var normal = campaign("NORMAL");
         UUID token = tx.execute(status -> normal.claim());
         var targets = tx.execute(status -> normal.candidates(token));
@@ -575,15 +575,15 @@ class CampaignIntegrationTest {
         UUID other = targets.getFirst().product().productId().equals(first) ? second : first;
         var direct =
                 new com.msa.ai.domain.campaign.dto.response.CampaignCandidate(
-                        A, identities.get(A).analyticsId(), "SALE_OPEN", published(other));
+                        A, identities.get(A).analyticsId(), "SOLD_OUT_SIMILAR", published(other));
         assertThat(tx.<Boolean>execute(status -> normal.emit(token, direct))).isFalse();
         tx.executeWithoutResult(status -> normal.complete(token));
 
         // 30일이 지나기 전에는 새 쿠폰 후보가 생겨도 막습니다.
         clock.now = now.plus(Duration.ofDays(29));
         Instant before = clock.instant();
-        UUID early = product("monthly", before.minusSeconds(7200), before.minusSeconds(60));
-        event(A, "add_to_wishlist", early, before.minusSeconds(120));
+        UUID early = product("monthly", before.minusSeconds(7200), before.minusSeconds(3600));
+        abandon(A, early, before);
         UUID beforeToken = tx.execute(status -> normal.claim());
         assertThat(candidatesOf(normal, beforeToken))
                 .noneMatch(c -> c.accountId().equals(A));
@@ -591,8 +591,8 @@ class CampaignIntegrationTest {
 
         clock.now = now.plus(Duration.ofDays(31));
         Instant later = clock.instant();
-        UUID next = product("monthly", later.minusSeconds(7200), later.minusSeconds(60));
-        event(A, "add_to_wishlist", next, later.minusSeconds(120));
+        UUID next = product("monthly", later.minusSeconds(7200), later.minusSeconds(3600));
+        abandon(A, next, later);
         UUID again = tx.execute(status -> normal.claim());
         var renewed = tx.execute(status -> normal.candidates(again));
         var target =
@@ -603,7 +603,7 @@ class CampaignIntegrationTest {
                                                 && c.product().productId().equals(next))
                         .findFirst()
                         .orElseThrow();
-        assertThat(target.ruleCode()).isEqualTo("SALE_OPEN");
+        assertThat(target.ruleCode()).isEqualTo("CHECKOUT_ABANDON");
         assertThat(tx.<Boolean>execute(status -> normal.emit(again, target))).isTrue();
     }
 
@@ -665,10 +665,10 @@ class CampaignIntegrationTest {
     void normalCouponAndReminderDoNotBlockEachOther() throws Exception {
         clock.now = Instant.parse("2026-11-25T01:00:00Z");
         Instant now = clock.instant();
-        UUID sale = product("both", now.minusSeconds(7200), now.minusSeconds(60));
-        UUID otherSale = product("both", now.minusSeconds(7200), now.minusSeconds(60));
-        event(A, "add_to_wishlist", sale, now.minusSeconds(120));
-        event(A, "add_to_wishlist", otherSale, now.minusSeconds(120));
+        UUID sale = product("both", now.minusSeconds(7200), now.minusSeconds(3600));
+        UUID otherSale = product("both", now.minusSeconds(7200), now.minusSeconds(3600));
+        abandon(A, sale, now);
+        abandon(A, otherSale, now);
         UUID viewed = product("both", now.minusSeconds(7200), now.minusSeconds(3600));
         for (int i = 0; i < 3; i++) event(A, "view_item", viewed, now.minusSeconds(i + 30));
         var normal = campaign("NORMAL");
@@ -678,7 +678,7 @@ class CampaignIntegrationTest {
         assertThat(targets)
                 .filteredOn(c -> c.accountId().equals(A))
                 .extracting(c -> c.ruleCode())
-                .containsExactlyInAnyOrder("SALE_OPEN", "REPEAT_VIEW");
+                .containsExactlyInAnyOrder("CHECKOUT_ABANDON", "REPEAT_VIEW");
         for (var target : targets)
             assertThat(tx.<Boolean>execute(status -> normal.emit(token, target))).isTrue();
         assertThat(
@@ -692,8 +692,8 @@ class CampaignIntegrationTest {
         // 쿠폰이 30일 동안 막혀 있어도 알림은 8일 뒤 다시 보낼 수 있습니다.
         clock.now = now.plus(Duration.ofDays(8));
         Instant later = clock.instant();
-        UUID nextSale = product("both", later.minusSeconds(7200), later.minusSeconds(60));
-        event(A, "add_to_wishlist", nextSale, later.minusSeconds(120));
+        UUID nextSale = product("both", later.minusSeconds(7200), later.minusSeconds(3600));
+        abandon(A, nextSale, later);
         UUID nextView = product("both", later.minusSeconds(7200), later.minusSeconds(3600));
         for (int i = 0; i < 3; i++) event(A, "view_item", nextView, later.minusSeconds(i + 30));
         UUID again = tx.execute(status -> normal.claim());
@@ -705,6 +705,104 @@ class CampaignIntegrationTest {
                             assertThat(c.ruleCode()).isEqualTo("REPEAT_VIEW");
                             assertThat(c.product().productId()).isEqualTo(nextView);
                         });
+    }
+
+    @Test
+    void normalSendsOnlyOneSaleOpenPerAccountEverySevenDays() throws Exception {
+        clock.now = Instant.parse("2026-11-25T01:00:00Z");
+        Instant now = clock.instant();
+        UUID first = product("opening", now.minusSeconds(7200), now.minusSeconds(60));
+        UUID second = product("opening", now.minusSeconds(7200), now.minusSeconds(60));
+        event(A, "add_to_wishlist", first, now.minusSeconds(120));
+        event(A, "add_to_wishlist", second, now.minusSeconds(120));
+        var normal = campaign("NORMAL");
+        UUID token = tx.execute(status -> normal.claim());
+        var open = single(candidatesOf(normal, token), A);
+        assertThat(open.ruleCode()).isEqualTo("SALE_OPEN");
+        assertThat(tx.<Boolean>execute(status -> normal.emit(token, open))).isTrue();
+        assertThat(candidatesOf(normal, token)).noneMatch(c -> c.accountId().equals(A));
+        UUID other = open.product().productId().equals(first) ? second : first;
+        var direct =
+                new com.msa.ai.domain.campaign.dto.response.CampaignCandidate(
+                        A, identities.get(A).analyticsId(), "SALE_OPEN", published(other));
+        assertThat(tx.<Boolean>execute(status -> normal.emit(token, direct))).isFalse();
+        tx.executeWithoutResult(status -> normal.complete(token));
+
+        // 6일째에는 새 판매 시작 상품이 있어도 막고 8일 뒤에는 다시 보냅니다.
+        clock.now = now.plus(Duration.ofDays(6));
+        Instant before = clock.instant();
+        UUID early = product("opening", before.minusSeconds(7200), before.minusSeconds(60));
+        event(A, "add_to_wishlist", early, before.minusSeconds(120));
+        UUID beforeToken = tx.execute(status -> normal.claim());
+        assertThat(candidatesOf(normal, beforeToken)).noneMatch(c -> c.accountId().equals(A));
+        tx.executeWithoutResult(status -> normal.complete(beforeToken));
+
+        clock.now = now.plus(Duration.ofDays(8));
+        Instant later = clock.instant();
+        UUID next = product("opening", later.minusSeconds(7200), later.minusSeconds(60));
+        event(A, "add_to_wishlist", next, later.minusSeconds(120));
+        UUID again = tx.execute(status -> normal.claim());
+        var renewed = single(candidatesOf(normal, again), A);
+        assertThat(renewed.ruleCode()).isEqualTo("SALE_OPEN");
+        assertThat(renewed.product().productId()).isEqualTo(next);
+        assertThat(tx.<Boolean>execute(status -> normal.emit(again, renewed))).isTrue();
+    }
+
+    @Test
+    void normalSaleOpenCouponAndReminderGroupsDoNotBlockEachOther() throws Exception {
+        clock.now = Instant.parse("2026-11-25T01:00:00Z");
+        Instant now = clock.instant();
+        UUID sale = product("groups", now.minusSeconds(7200), now.minusSeconds(60));
+        event(A, "add_to_wishlist", sale, now.minusSeconds(120));
+        UUID abandoned = product("groups", now.minusSeconds(7200), now.minusSeconds(3600));
+        abandon(A, abandoned, now);
+        UUID viewed = product("groups", now.minusSeconds(7200), now.minusSeconds(3600));
+        for (int i = 0; i < 3; i++) event(A, "view_item", viewed, now.minusSeconds(i + 30));
+        var normal = campaign("NORMAL");
+        UUID token = tx.execute(status -> normal.claim());
+        var targets = candidatesOf(normal, token);
+        // 세 묶음에서 한 회차에 1건씩 모두 나갑니다.
+        assertThat(targets)
+                .filteredOn(c -> c.accountId().equals(A))
+                .extracting(c -> c.ruleCode())
+                .containsExactlyInAnyOrder("SALE_OPEN", "CHECKOUT_ABANDON", "REPEAT_VIEW");
+        for (var target : targets)
+            assertThat(tx.<Boolean>execute(status -> normal.emit(token, target))).isTrue();
+        assertThat(
+                        db.queryForObject(
+                                "select count(*) from ai.campaign_decisions where account_id=?",
+                                Integer.class,
+                                A))
+                .isEqualTo(3);
+        tx.executeWithoutResult(status -> normal.complete(token));
+
+        // 8일 뒤에는 SALE_OPEN과 알림은 다시 나가고 다른 쿠폰만 30일 제한으로 막힙니다.
+        clock.now = now.plus(Duration.ofDays(8));
+        Instant later = clock.instant();
+        UUID nextSale = product("groups", later.minusSeconds(7200), later.minusSeconds(60));
+        event(A, "add_to_wishlist", nextSale, later.minusSeconds(120));
+        UUID nextAbandoned = product("groups", later.minusSeconds(7200), later.minusSeconds(3600));
+        abandon(A, nextAbandoned, later);
+        UUID nextView = product("groups", later.minusSeconds(7200), later.minusSeconds(3600));
+        for (int i = 0; i < 3; i++) event(A, "view_item", nextView, later.minusSeconds(i + 30));
+        UUID again = tx.execute(status -> normal.claim());
+        assertThat(candidatesOf(normal, again))
+                .filteredOn(c -> c.accountId().equals(A))
+                .extracting(c -> c.ruleCode())
+                .containsExactlyInAnyOrder("SALE_OPEN", "REPEAT_VIEW");
+    }
+
+    com.msa.ai.domain.campaign.dto.response.CampaignCandidate single(
+            java.util.List<com.msa.ai.domain.campaign.dto.response.CampaignCandidate> all,
+            UUID account) {
+        var mine = all.stream().filter(c -> c.accountId().equals(account)).toList();
+        assertThat(mine).hasSize(1);
+        return mine.getFirst();
+    }
+
+    void abandon(UUID account, UUID product, Instant now) {
+        event(account, "begin_checkout", product, now.minusSeconds(3600));
+        event(account, "checkout_abandoned", product, now.minusSeconds(2400));
     }
 
     java.util.List<com.msa.ai.domain.campaign.dto.response.CampaignCandidate> candidatesOf(
@@ -813,7 +911,7 @@ class CampaignIntegrationTest {
         }
         UUID token = store.claim();
         var targets = tx.execute(status -> normal.candidates(token));
-        // 일반 모드는 쿠폰을 계정마다 30일에 1건만 보내므로 관심 상품이 3개여도 1건만 나갑니다.
+        // 일반 모드는 SALE_OPEN을 계정마다 7일에 1건만 보내므로 관심 상품이 3개여도 1건만 나갑니다.
         assertThat(targets).hasSize(1);
         for (var target : targets) tx.executeWithoutResult(status -> normal.emit(token, target));
         assertThat(db.queryForObject("select count(*) from ai.outbox_events", Integer.class))
